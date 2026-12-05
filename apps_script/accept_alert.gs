@@ -1,21 +1,21 @@
-// 제안 수락 텔레그램 알림 (Google Apps Script)
-// 후보리스트 탭들의 '피드백' 열에서 '제안응답: 수락' 기록이 새로 생기면 텔레그램으로 알림
-// 10분마다 확인하고, 이미 알린 응답(사람인 이벤트 ID)은 다시 알리지 않는다.
+// 수락한 후보자 텔레그램 알림 (Google Apps Script)
+// '02.수락한 후보자 관리' 탭에 새 행이 올라오면 텔레그램으로 알림 (후보자 컨택용)
+// 10분마다 확인하고, 이미 알린 행은 다시 알리지 않는다.
 // interview_alert.gs와 같은 프로젝트에 넣어도 이름이 겹치지 않도록 ACC_/acc 접두사를 쓴다.
 
-const ACC_SHEET_ID = '1TxbFMxaNSxPoMTzg21c-xSwzc5hObSrc7RC-w2Jw5_E';
-const ACC_TABS = ['후보리스트', '후보리스트_2', '후보리스트_통합'];
+const ACC_SHEET_ID = '135WKLgqiTyZ0zTgd_AFW26X_tj_qw1-_dDJpqQRneco';
+const ACC_TAB_NAME = '02.수락한 후보자 관리';
 const ACC_TZ = 'Asia/Seoul';
-const ACC_RECENT_DAYS = 3;  // 이 기간보다 오래된 수락은 알리지 않는다
-const ACC_SEEN_DAYS = 14;   // 알린 기록 보관 기간
-const ACC_SEEN_KEY = 'ACC_SEEN';
+const ACC_SEEN_PREFIX = 'ACC_SEEN_';
+const ACC_CHUNK = 8000;     // 스크립트 속성 1개당 9KB 제한 때문에 나눠 저장
+const ACC_BATCH = 10;       // 텔레그램 메시지 1개에 담는 최대 후보자 수
 
-// 헤더명으로 찾고, 못 찾으면 fallback 열(0부터: A=0, B=1, F=5, W=22)을 사용
+// 헤더명에 키워드가 들어 있으면 그 열을 쓴다. 못 찾으면 그 항목은 생략
 const ACC_FIELDS = {
-  company: { keys: ['A62', '기업명', '업체', '회사'], fallback: 0 },
-  position: { keys: ['포지션명'], fallback: 1 },
-  name: { keys: ['후보명', '후보자명', '이름'], fallback: 5 },
-  feedback: { keys: ['피드백'], fallback: 22 },
+  name: ['후보자명', '후보명', '이름', '성명', '후보자'],
+  company: ['기업명', '업체', '회사', '기업'],
+  position: ['포지션명', '포지션'],
+  phone: ['연락처', '휴대폰', '핸드폰', '전화'],
 };
 
 // 시간 트리거 설치: 이 함수를 한 번만 실행
@@ -27,82 +27,93 @@ function createAcceptTrigger() {
 }
 
 function notifyAccepts() {
+  const rows = accReadRows_();
   const props = PropertiesService.getScriptProperties();
-  const stored = props.getProperty(ACC_SEEN_KEY);
+  const stored = accLoadSeen_(props);
   const firstRun = stored === null;
-  const seen = firstRun ? {} : JSON.parse(stored);
-  const now = Date.now();
+  const seen = {};
+  (stored || []).forEach(k => seen[k] = true);
 
-  const found = accCollect_();
   const fresh = [];
-  found.forEach(it => {
-    if (seen[it.key]) return;
-    seen[it.key] = now;
-    // 첫 실행은 기존 수락 기록을 알림 없이 기록만 한다
-    if (!firstRun && now - it.time <= ACC_RECENT_DAYS * 86400000) fresh.push(it);
+  const keys = [];
+  rows.forEach(it => {
+    keys.push(it.key);
+    // 첫 실행은 기존 행을 알림 없이 기록만 한다. 같은 키가 중복되면 한 번만 알린다.
+    if (!firstRun && !seen[it.key]) { fresh.push(it); seen[it.key] = true; }
   });
 
-  Object.keys(seen).forEach(k => { if (now - seen[k] > ACC_SEEN_DAYS * 86400000) delete seen[k]; });
-
-  if (fresh.length) accSendTelegram_(accBuildMessage_(fresh));  // 전송 실패 시 기록을 저장하지 않아 다음에 재시도
-  props.setProperty(ACC_SEEN_KEY, JSON.stringify(seen));
-  console.log('수락 ' + fresh.length + '건 알림' + (firstRun ? ' (첫 실행: 기존 ' + found.length + '건 기록)' : ''));
+  for (let i = 0; i < fresh.length; i += ACC_BATCH) {
+    accSendTelegram_(accBuildMessage_(fresh.slice(i, i + ACC_BATCH), fresh.length));
+  }
+  // 전송이 모두 성공한 뒤에만 기록한다. 실패하면 다음 실행에서 다시 시도한다.
+  accSaveSeen_(props, keys);
+  console.log('새 후보자 ' + fresh.length + '명 알림' + (firstRun ? ' (첫 실행: 기존 ' + keys.length + '건 기록)' : ''));
 }
 
-// '2026년 8월 14일 15:54' -> epoch ms (KST)
-function accParseTime_(text) {
-  const m = String(text).match(/(\d{4})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일\s*(\d{1,2}):(\d{2})/);
-  if (!m) return NaN;
-  return Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4] - 9, +m[5]);
+function accHash_(s) {
+  const bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, s, Utilities.Charset.UTF_8);
+  return bytes.slice(0, 4).map(b => ('0' + (b & 0xff).toString(16)).slice(-2)).join('');
 }
 
-function accCollect_() {
+function accLoadSeen_(props) {
+  const first = props.getProperty(ACC_SEEN_PREFIX + '0');
+  if (first === null) return null;
+  let s = '';
+  for (let i = 0; props.getProperty(ACC_SEEN_PREFIX + i) !== null; i++) s += props.getProperty(ACC_SEEN_PREFIX + i);
+  return s ? s.split(',') : [];
+}
+
+function accSaveSeen_(props, keys) {
+  Object.keys(props.getProperties()).filter(k => k.indexOf(ACC_SEEN_PREFIX) === 0).forEach(k => props.deleteProperty(k));
+  const s = keys.join(',');
+  const n = Math.max(1, Math.ceil(s.length / ACC_CHUNK));
+  for (let i = 0; i < n; i++) props.setProperty(ACC_SEEN_PREFIX + i, s.slice(i * ACC_CHUNK, (i + 1) * ACC_CHUNK));
+}
+
+function accReadRows_() {
   const ss = SpreadsheetApp.openById(ACC_SHEET_ID);
-  const out = [];
-  const byKey = {};
-  ACC_TABS.forEach(tab => {
-    const sheet = ss.getSheetByName(tab);
-    if (!sheet) { console.log("탭 없음: " + tab); return; }
-    const rows = sheet.getDataRange().getDisplayValues();
-    if (!rows.length) return;
-    const header = rows[0];
-    const col = {};
-    Object.keys(ACC_FIELDS).forEach(f => {
-      const i = header.findIndex(h => ACC_FIELDS[f].keys.some(k => String(h).trim() === k || (k.length > 2 && String(h).indexOf(k) >= 0)));
-      col[f] = i >= 0 ? i : ACC_FIELDS[f].fallback;
-    });
-    for (let r = 1; r < rows.length; r++) {
-      const fb = String(rows[r][col.feedback] || '');
-      if (fb.indexOf('제안응답') < 0) continue;
-      // 가장 마지막 제안응답만 현재 응답으로 본다
-      const parts = fb.split('제안응답:');
-      const last = parts[parts.length - 1];
-      if (last.trim().indexOf('수락') !== 0) continue;
-      const time = accParseTime_(last);
-      if (isNaN(time)) continue;
-      const ev = last.match(/이벤트:\s*([0-9a-zA-Z]+)/);
-      const key = ev ? ev[1] : tab + '#' + r + '#' + time;
-      if (byKey[key]) continue;  // 탭이 겹쳐도 한 번만
-      const o = {
-        key: key,
-        time: time,
-        name: String(rows[r][col.name] || '').trim(),
-        company: String(rows[r][col.company] || '').trim(),
-        position: String(rows[r][col.position] || '').trim(),
-      };
-      byKey[key] = o;
-      out.push(o);
-    }
+  const sheet = ss.getSheetByName(ACC_TAB_NAME);
+  if (!sheet) throw new Error("'" + ACC_TAB_NAME + "' 탭을 찾을 수 없습니다.");
+  const values = sheet.getDataRange().getDisplayValues();
+
+  // 이름 열 헤더가 있는 행을 헤더로 본다(앞 10행 안). 없으면 1행.
+  let headerRow = 0;
+  for (let r = 0; r < Math.min(10, values.length); r++) {
+    if (values[r].some(h => ACC_FIELDS.name.some(k => String(h).indexOf(k) >= 0))) { headerRow = r; break; }
+  }
+  const header = values[headerRow] || [];
+  const col = {};
+  Object.keys(ACC_FIELDS).forEach(f => {
+    const i = header.findIndex(h => ACC_FIELDS[f].some(k => String(h).indexOf(k) >= 0));
+    if (i >= 0) col[f] = i;
   });
+
+  const out = [];
+  for (let r = headerRow + 1; r < values.length; r++) {
+    const row = values[r];
+    const o = {};
+    Object.keys(col).forEach(f => o[f] = String(row[col[f]] || '').trim());
+    // 식별 열을 못 찾았거나 비어 있으면 그 행의 앞쪽 값 몇 개로 대신한다
+    const ident = [o.name, o.company, o.position].filter(Boolean);
+    const fallback = row.map(c => String(c).trim()).filter(Boolean).slice(0, 4);
+    if (!ident.length && !fallback.length) continue;  // 빈 행
+    o.summary = fallback.join(' / ');
+    o.key = accHash_((ident.length ? ident : fallback).join('|'));
+    out.push(o);
+  }
   return out;
 }
 
-function accBuildMessage_(items) {
-  const lines = ['✅ 제안 수락 ' + items.length + '건', ''];
+function accBuildMessage_(items, total) {
+  const lines = ['✅ 수락한 후보자 ' + total + '명 (컨택 필요)', ''];
   items.forEach((it, i) => {
-    lines.push('[' + (i + 1) + '] ' + (it.name || '(이름 없음)'));
-    lines.push('    ' + it.company + ' / ' + it.position);
-    lines.push('    응답 ' + Utilities.formatDate(new Date(it.time), ACC_TZ, 'M/d HH:mm'));
+    if (it.name || it.company || it.position) {
+      lines.push('[' + (i + 1) + '] ' + (it.name || '(이름 없음)') + (it.phone ? '  ' + it.phone : ''));
+      const sub = [it.company, it.position].filter(Boolean).join(' / ');
+      if (sub) lines.push('    ' + sub);
+    } else {
+      lines.push('[' + (i + 1) + '] ' + it.summary);
+    }
   });
   return lines.join('\n');
 }
